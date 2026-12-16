@@ -1,0 +1,69 @@
+{
+ "stats": {
+  "A": {
+   "ok": 16,
+   "struggle": 112.62267923355103,
+   "hints": 4
+  },
+  "I LOVE YOU": {
+   "ok": 14,
+   "struggle": 322.0867164134979,
+   "hints": 20
+  },
+  "THUMBS DOWN": {
+   "ok": 1,
+   "struggle": 0.2463970184326172,
+   "hints": 0
+  },
+  "THUMBS UP": {
+   "ok": 1,
+   "struggle": 0.922616720199585,
+   "hints": 0
+  },
+  "THREE": {
+   "ok": 1,
+   "struggle": 36.11069464683533,
+   "hints": 4
+  },
+  "FOUR": {
+   "ok": 4,
+   "struggle": 20.06384015083313,
+   "hints": 0
+  },
+  "SEVEN": {
+   "ok": 5,
+   "struggle": 53.54582595825195,
+   "hints": 2
+  },
+  "FIVE": {
+   "ok": 2,
+   "struggle": 11.258288145065308,
+   "hints": 0
+  },
+  "EIGHT": {
+   "ok": 2,
+   "struggle": 19.380577087402344,
+   "hints": 0
+  },
+  "B": {
+   "ok": 5,
+   "struggle": 27.723289966583252,
+   "hints": 0
+  },
+  "D": {
+   "ok": 4,
+   "struggle": 53.11778211593628,
+   "hints": 2
+  },
+  "C": {
+   "ok": 0,
+   "struggle": 3.25492000579834,
+   "hints": 0
+  }
+ },
+ "learned": [
+  "A",
+  "B",
+  "SEVEN"
+ ]
+}
