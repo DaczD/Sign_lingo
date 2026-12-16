@@ -56,6 +56,8 @@ class SignTeacherApp:
         self.profile = get_profile()          # lite settings on a Raspberry Pi
         self._shown_seq = 0            # newest camera frame already drawn
         self._last_rseq = 0            # newest hand-tracking result already used
+        self._detection_key = None     # cached result for (tracking result, selected sign)
+        self._detection_result = (False, 0.0, "No hand detected")
         self._photo = None             # reused Tk image (avoids allocating one per frame)
         self._photo_size = None
         self._fb_shown = None          # last feedback text/colour put on the label
@@ -559,6 +561,7 @@ class SignTeacherApp:
     # ====================== Normal app methods ======================
     def set_sign(self, sign, prefix=""):
         self.current_sign = sign
+        self._detection_key = None     # the selected sign/history changed; classify again
         self._show_reference(sign)
         size = 52 if len(sign) <= 2 else (30 if len(sign) <= 8 else 22)   # long phrases get a smaller font
         self.lbl_sign.config(text=sign, font=("Segoe UI", size, "bold"), wraplength=380)
@@ -628,8 +631,12 @@ class SignTeacherApp:
             else:
                 self.tip_history.clear()
  
-        is_correct, confidence, msg = check_hand_shape(
-            hand_landmarks, self.current_sign, self.tip_history)
+        detection_key = (rseq, self.current_sign)
+        if detection_key != self._detection_key:
+            self._detection_result = check_hand_shape(
+                hand_landmarks, self.current_sign, self.tip_history)
+            self._detection_key = detection_key
+        is_correct, confidence, msg = self._detection_result
         hold_needed = (self.motion_hold_time if self.current_sign in MOTION_SIGNS
                        else self.correct_hold_time)
         now = time.time()
