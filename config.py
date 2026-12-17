@@ -68,7 +68,7 @@ CACHE_MAX_FILES = 400
 MEMORY_FILE = os.path.join(BASE_DIR, "miku_memory.json")
  
 # ====================== CAMERA / LITE MODE ======================
-CAMERA_BACKEND = "auto"       # "auto" | "opencv"  (Pi Camera ribbon works through libcamerify; USB webcams work directly)
+CAMERA_BACKEND = "auto"       # "auto" | "opencv"  (Pi Camera ribbon works through Picamera2; USB webcams work directly)
 CAMERA_INDEX = 0             # first USB camera to try; the others are tried automatically
 CAMERA_SIZE = (640, 480)     # lower (e.g. (480, 360)) = faster on a Raspberry Pi
 CAMERA_FPS = 30

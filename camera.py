@@ -3,13 +3,10 @@ camera.py - Opens whatever camera the computer has and hands out BGR frames.
  
 Raspberry Pi 4 + ribbon-cable Pi Camera (libcamera stack):
     The ribbon camera is not a normal V4L2 webcam, so plain cv2.VideoCapture(0) fails.
-    `libcamerify` fixes that: it wraps a program so libcamera cameras look like /dev/video0.
-    main.py relaunches itself through libcamerify automatically on a Pi, or you can run:
- 
-        libcamerify python main.py
- 
-USB webcams keep working through OpenCV (V4L2) with or without libcamerify.
- 
+    It is read with the Picamera2 library instead (sudo apt install python3-picamera2).
+
+USB webcams keep working through OpenCV (V4L2).
+
     cam = Camera().open()        # raises CameraError with a readable message
     ok, frame = cam.read()       # same as cv2.VideoCapture.read()
     cam.release()
@@ -18,10 +15,8 @@ Speed: call cam.start() after open(). A background thread then keeps grabbing fr
 window never waits for the camera; cam.latest() / cam.wait_frame() give the newest frame instantly.
 (On Windows the DirectShow backend + MJPG is used - far faster than the default MSMF backend.)
  
-Test it alone (prints what was tried):   libcamerify python camera.py
+Test it alone (prints what was tried):   python camera.py
 """
-import os
-import shutil
 import sys
 import threading
 import time
@@ -35,23 +30,48 @@ class CameraError(Exception):
     pass
  
  
-def under_libcamerify():
-    """True when this process was started through libcamerify (its V4L2 shim is preloaded)."""
-    return "v4l2-compat" in os.environ.get("LD_PRELOAD", "")
- 
- 
-def libcamerify_path():
-    """Full path of the libcamerify command, or None if it is not installed."""
-    return shutil.which("libcamerify")
- 
- 
+class _PiCamera:
+    """The ribbon Pi Camera through Picamera2, with the cv2.VideoCapture methods Camera uses."""
+    def __init__(self, size, fps):
+        from picamera2 import Picamera2  # type: ignore[reportMissingImports]
+        ribbon = [i for i, info in enumerate(Picamera2.global_camera_info())
+                  if "usb" not in info.get("Id", "")]     # USB webcams are left to OpenCV
+        if not ribbon:
+            raise RuntimeError("no ribbon camera found")
+        self._cam = Picamera2(ribbon[0])
+        try:
+            self._cam.configure(self._cam.create_video_configuration(
+                main={"size": tuple(size), "format": "RGB888"},    # "RGB888" arrays are in BGR order
+                controls={"FrameRate": fps}, queue=False))
+            self._cam.start()
+        except Exception:
+            self._cam.close()
+            raise
+
+    def read(self):
+        try:
+            return True, self._cam.capture_array("main")
+        except Exception as exc:
+            print("camera read error:", exc)
+            return False, None
+
+    def isOpened(self):
+        return self._cam is not None
+
+    def release(self):
+        if self._cam is not None:
+            self._cam.stop()
+            self._cam.close()
+            self._cam = None
+
+
 class Camera:
     def __init__(self, index=CAMERA_INDEX, size=CAMERA_SIZE, fps=CAMERA_FPS):
         self.index = index
         self.size = size
         self.fps = fps
         self.name = "none"
-        self._cv = None                 # cv2.VideoCapture object
+        self._cv = None                 # cv2.VideoCapture or _PiCamera object
         self.log = []                   # what was tried (shown if everything fails)
         self.swap_rb = False            # set True if colours look blue/orange-swapped
         self._wh = tuple(size)          # real (width, height) the camera delivers
@@ -65,7 +85,7 @@ class Camera:
     # ---------------- opening ----------------
     def open(self):
         try:
-            ok = self._open_opencv()
+            ok = self._open_camera()
         except Exception as exc:                         # never crash while probing
             self.log.append(f"opencv: {exc}")
             ok = False
@@ -73,13 +93,20 @@ class Camera:
             return self
         raise CameraError(self.help_text())
  
+    def _open_camera(self):
+        """Ribbon Pi Camera first (Linux), otherwise OpenCV."""
+        if sys.platform.startswith("linux"):
+            try:
+                self._cv = _PiCamera(self.size, self.fps)
+                self.name = "Pi Camera via Picamera2"
+                return True
+            except Exception as exc:
+                self.log.append(f"picamera2: {exc}")
+        return self._open_opencv()
+
     def _open_opencv(self):
         linux = sys.platform.startswith("linux")
         windows = sys.platform.startswith("win")
-        shim = under_libcamerify()
-        if linux and not shim and libcamerify_path():
-            self.log.append("not started through libcamerify - the ribbon Pi Camera will not be seen "
-                            "(run: libcamerify python main.py)")
         tries = [self.index] + [i for i in range(6) if i != self.index]
         for i in tries:
             if linux:
@@ -91,8 +118,8 @@ class Camera:
             if not cap.isOpened():
                 cap.release()
                 continue
-            # MJPG is lighter for USB webcams, but the libcamerify shim only offers raw formats.
-            if (linux and not shim) or windows:
+            # MJPG is lighter for USB webcams.
+            if linux or windows:
                 cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
             cap.set(cv2.CAP_PROP_FRAME_WIDTH, self.size[0])
             cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self.size[1])
@@ -101,7 +128,7 @@ class Camera:
             self._wh = (int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)) or self.size[0],
                         int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT)) or self.size[1])
             good = False
-            for _ in range(15 if shim else 8):                                   # warm-up: libcamera needs a moment
+            for _ in range(8):                                                   # warm-up: a camera needs a moment
                 ok, frame = cap.read()
                 frame = self._fix(frame) if ok else frame
                 if ok and frame is not None and frame.ndim == 3:
@@ -110,8 +137,7 @@ class Camera:
                 time.sleep(0.15)
             if good:
                 self._cv = cap
-                self.name = (f"Pi Camera via libcamerify (/dev/video{i})" if shim
-                             else f"USB/OpenCV camera #{i}")
+                self.name = f"USB/OpenCV camera #{i}"
                 return True
             cap.release()
             self.log.append(f"opencv: /dev/video{i} opened but gave no picture")
@@ -120,13 +146,13 @@ class Camera:
  
     # ---------------- using ----------------
     def _fix(self, frame):
-        """libcamerify can give a raw flat buffer, e.g. shape (1, 921600). Turn it into a real BGR image."""
+        """Some camera drivers give a raw flat buffer, e.g. shape (1, 921600). Turn it into a real BGR image."""
         if frame is None or frame.size == 0:
             return frame
         w, h = self._wh
         if frame.ndim == 3 and frame.shape[2] == 3:
             pass                                                     # already a normal image
-        elif frame.size == w * h * 3:                                # 24-bit raw (what libcamerify sends)
+        elif frame.size == w * h * 3:                                # 24-bit raw
             frame = frame.reshape(h, w, 3)
         elif frame.size == w * h * 2:                                # YUYV raw
             frame = cv2.cvtColor(frame.reshape(h, w, 2), cv2.COLOR_YUV2BGR_YUY2)
@@ -169,7 +195,7 @@ class Camera:
                             self._cv = None
                         time.sleep(1.0)
                         if not self._stop:
-                            self._open_opencv()
+                            self._open_camera()
                     except Exception as exc:
                         print("camera reopen failed:", exc)
                     fails = 0 if self._cv is not None else 50
@@ -225,17 +251,17 @@ class Camera:
     def help_text(self):
         tried = "\n".join("  - " + line for line in self.log) or "  - nothing was tried"
         tips = ("\nOn a Raspberry Pi 4:\n"
-                "  * Pi Camera:  sudo apt install -y libcamera-tools v4l2-compat   (package names vary:\n"
-                "                the command you need is `libcamerify`; try `sudo apt install libcamera-v4l2`)\n"
+                "  * Pi Camera:  sudo apt install -y python3-picamera2\n"
+                "                in a virtual environment, create it with --system-site-packages\n"
                 "  * Test the camera:  rpicam-hello   (or libcamera-hello)\n"
-                "  * Run the app:      libcamerify python main.py\n"
+                "  * Run the app:      python main.py\n"
                 "  * Check the ribbon c         able, then reboot.\n"
                 "  * USB webcam: ls /dev/video*   and   sudo usermod -aG video $USER (log out/in)\n"
                 "  * Make sure no other program is using the camera.")
         return "Could not open a camera.\n" + tried + tips
  
  
-if __name__ == "__main__":                # libcamerify python camera.py  -> quick diagnostic
+if __name__ == "__main__":                # python camera.py  -> quick diagnostic
     cam = Camera()
     try:
         cam.open().start()
