@@ -1,229 +1,312 @@
 """
-camera.py - Opens whatever camera the computer has and hands out BGR frames.
- 
-Raspberry Pi 4 + ribbon-cable Pi Camera (libcamera stack):
-    The ribbon camera is not a normal V4L2 webcam, so plain cv2.VideoCapture(0) fails.
-    `libcamerify` fixes that: it wraps a program so libcamera cameras look like /dev/video0.
-    main.py relaunches itself through libcamerify automatically on a Pi, or you can run:
- 
-        libcamerify python main.py
- 
-USB webcams keep working through OpenCV (V4L2) with or without libcamerify.
- 
-    cam = Camera().open()        # raises CameraError with a readable message
-    ok, frame = cam.read()       # same as cv2.VideoCapture.read()
-    cam.release()
- 
-Speed: call cam.start() after open(). A background thread then keeps grabbing frames so the
-window never waits for the camera; cam.latest() / cam.wait_frame() give the newest frame instantly.
-(On Windows the DirectShow backend + MJPG is used - far faster than the default MSMF backend.)
- 
-Test it alone (prints what was tried):   libcamerify python camera.py
+camera.py - Picamera2-first camera capture returning contiguous RGB uint8 frames.
+
+On Raspberry Pi 4 (Ubuntu 26.10):
+  Uses native Picamera2 (libcamera Python bindings) with:
+    * Hardware horizontal flip (libcamera.Transform(hflip=1)) -> zero CPU flip
+    * Hardware ISP scaling & FrameDurationLimits -> zero CPU resize, bounded bandwidth
+    * BGR888 stream format -> R-G-B memory order directly usable by Pillow & MediaPipe
+    * queue=False + buffer_count=2 + explicit req.release() -> zero stale frames or leaks
+  Note: On Pi 4, the ISP lores stream only supports YUV420, so we configure `main`
+  directly at the compact display size (e.g. 480x360) and stride-slice for inference.
+
+USB webcams / non-Pi systems fall back to optional OpenCV only if needed.
+Test standalone:  python3 camera.py
 """
-import os
-import shutil
 import sys
 import threading
 import time
- 
-import cv2  # type: ignore[reportMissingImports]
- 
-from config import CAMERA_FPS, CAMERA_INDEX, CAMERA_SIZE
- 
- 
+
+import numpy as np
+
+from config import CAMERA_BACKEND, CAMERA_FPS, CAMERA_INDEX, CAMERA_SIZE, CAMERA_SWAP_RB
+
+
 class CameraError(Exception):
     pass
- 
- 
-def under_libcamerify():
-    """True when this process was started through libcamerify (its V4L2 shim is preloaded)."""
-    return "v4l2-compat" in os.environ.get("LD_PRELOAD", "")
- 
- 
-def libcamerify_path():
-    """Full path of the libcamerify command, or None if it is not installed."""
-    return shutil.which("libcamerify")
- 
- 
+
+
 class Camera:
-    def __init__(self, index=CAMERA_INDEX, size=CAMERA_SIZE, fps=CAMERA_FPS):
+    def __init__(self, index=CAMERA_INDEX, size=CAMERA_SIZE, fps=CAMERA_FPS,
+                 backend=CAMERA_BACKEND, swap_rb=CAMERA_SWAP_RB):
         self.index = index
-        self.size = size
-        self.fps = fps
+        self.size = tuple(size)
+        self.fps = max(1, int(fps))
+        self.backend = backend
+        self.swap_rb = swap_rb
+        self.mirror = True
         self.name = "none"
-        self._cv = None                 # cv2.VideoCapture object
-        self.log = []                   # what was tried (shown if everything fails)
-        self.swap_rb = False            # set True if colours look blue/orange-swapped
-        self._wh = tuple(size)          # real (width, height) the camera delivers
-        self.mirror = True              # flip each frame once, in the capture thread
+        self.log = []
+
+        self._picam = None
+        self._cv = None
+        self._cv2_mod = None
         self._thread = None
         self._stop = False
         self._cond = threading.Condition()
         self._latest = None
         self._seq = 0
- 
+
     # ---------------- opening ----------------
     def open(self):
-        try:
-            ok = self._open_opencv()
-        except Exception as exc:                         # never crash while probing
-            self.log.append(f"opencv: {exc}")
-            ok = False
-        if ok:
-            return self
+        if self.backend in ("auto", "picamera2"):
+            try:
+                if self._open_picamera2():
+                    return self
+            except Exception as exc:
+                self.log.append(f"picamera2: {exc}")
+
+        if self.backend in ("auto", "opencv"):
+            try:
+                if self._open_opencv():
+                    return self
+            except Exception as exc:
+                self.log.append(f"opencv: {exc}")
+
         raise CameraError(self.help_text())
- 
+
+    def _open_picamera2(self):
+        try:
+            from picamera2 import Picamera2
+            from libcamera import Transform
+        except ImportError as exc:
+            self.log.append(f"picamera2 not installed ({exc})")
+            return False
+
+        cameras = Picamera2.global_camera_info()
+        if not cameras:
+            self.log.append("picamera2: no CSI camera detected")
+            return False
+
+        picam = Picamera2(camera_num=min(self.index, len(cameras) - 1))
+        try:
+            frame_us = int(1_000_000 / self.fps)
+            transform = Transform(hflip=1) if self.mirror else Transform()
+            # In Picamera2, "BGR888" stores pixels in [R, G, B] byte order in memory.
+            cfg = picam.create_video_configuration(
+                main={"size": self.size, "format": "BGR888"},
+                transform=transform,
+                buffer_count=2,
+                queue=False,
+                controls={"FrameDurationLimits": (frame_us, frame_us)},
+            )
+            picam.configure(cfg)
+            picam.start()
+
+            # Verify one real frame arrives before declaring success
+            req = picam.capture_request(flush=True)
+            try:
+                arr = req.make_array("main")
+                if arr is None or arr.ndim != 3 or arr.shape[2] < 3:
+                    raise RuntimeError("unexpected frame shape from Picamera2")
+            finally:
+                req.release()
+
+            self._picam = picam
+            model = cameras[min(self.index, len(cameras) - 1)].get("Model", "Pi Camera")
+            self.name = f"Picamera2 ({model} {self.size[0]}x{self.size[1]}@{self.fps}fps)"
+            return True
+        except Exception:
+            try:
+                picam.stop()
+            except Exception:
+                pass
+            try:
+                picam.close()
+            except Exception:
+                pass
+            raise
+
     def _open_opencv(self):
+        try:
+            import cv2  # Optional fallback for USB webcams / desktop dev
+        except ImportError:
+            self.log.append("opencv fallback unavailable (opencv-python not installed)")
+            return False
+
+        self._cv2_mod = cv2
         linux = sys.platform.startswith("linux")
         windows = sys.platform.startswith("win")
-        shim = under_libcamerify()
-        if linux and not shim and libcamerify_path():
-            self.log.append("not started through libcamerify - the ribbon Pi Camera will not be seen "
-                            "(run: libcamerify python main.py)")
         tries = [self.index] + [i for i in range(6) if i != self.index]
+
         for i in tries:
             if linux:
                 cap = cv2.VideoCapture(i, cv2.CAP_V4L2)
             elif windows:
-                cap = cv2.VideoCapture(i, cv2.CAP_DSHOW)      # MSMF (the default) is slow to open and low fps
+                cap = cv2.VideoCapture(i, cv2.CAP_DSHOW)
             else:
                 cap = cv2.VideoCapture(i)
             if not cap.isOpened():
                 cap.release()
                 continue
-            # MJPG is lighter for USB webcams, but the libcamerify shim only offers raw formats.
-            if (linux and not shim) or windows:
+            if linux or windows:
                 cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
             cap.set(cv2.CAP_PROP_FRAME_WIDTH, self.size[0])
             cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self.size[1])
             cap.set(cv2.CAP_PROP_FPS, self.fps)
-            cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)                                  # always the newest frame
-            self._wh = (int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)) or self.size[0],
-                        int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT)) or self.size[1])
+            cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+
             good = False
-            for _ in range(15 if shim else 8):                                   # warm-up: libcamera needs a moment
+            for _ in range(6):
                 ok, frame = cap.read()
-                frame = self._fix(frame) if ok else frame
                 if ok and frame is not None and frame.ndim == 3:
                     good = True
                     break
-                time.sleep(0.15)
+                time.sleep(0.08)
             if good:
                 self._cv = cap
-                self.name = (f"Pi Camera via libcamerify (/dev/video{i})" if shim
-                             else f"USB/OpenCV camera #{i}")
+                self.name = f"USB/OpenCV camera #{i}"
                 return True
             cap.release()
-            self.log.append(f"opencv: /dev/video{i} opened but gave no picture")
+            self.log.append(f"opencv: camera #{i} opened but returned no frames")
+
         self.log.append("opencv: no working camera index (0-5)")
         return False
- 
-    # ---------------- using ----------------
-    def _fix(self, frame):
-        """libcamerify can give a raw flat buffer, e.g. shape (1, 921600). Turn it into a real BGR image."""
-        if frame is None or frame.size == 0:
-            return frame
-        w, h = self._wh
-        if frame.ndim == 3 and frame.shape[2] == 3:
-            pass                                                     # already a normal image
-        elif frame.size == w * h * 3:                                # 24-bit raw (what libcamerify sends)
-            frame = frame.reshape(h, w, 3)
-        elif frame.size == w * h * 2:                                # YUYV raw
-            frame = cv2.cvtColor(frame.reshape(h, w, 2), cv2.COLOR_YUV2BGR_YUY2)
-        elif frame.size == w * h * 4:                                # 32-bit raw (XRGB / XBGR)
-            frame = frame.reshape(h, w, 4)[:, :, :3]
-        else:
-            return frame
-        return frame[:, :, ::-1].copy() if self.swap_rb else frame
- 
+
     # ---------------- background capture ----------------
     def start(self):
-        """Start the capture thread (call once, after open())."""
-        if self._thread is None and self._cv is not None:
+        if self._thread is None and (self._picam is not None or self._cv is not None):
             self._stop = False
-            self._thread = threading.Thread(target=self._reader, name="camera-reader", daemon=True)
+            self._thread = threading.Thread(
+                target=self._reader, name="camera-reader", daemon=True
+            )
             self._thread.start()
         return self
- 
-    def _reader(self):
-        cap, fails = self._cv, 0
-        while not self._stop and cap is not None:
-            ok, frame = cap.read()
-            frame = self._fix(frame) if ok else None
-            if not ok or frame is None or frame.size == 0:
-                fails += 1
-                if fails > 200:                       # camera unplugged / stuck
-                    break
-                time.sleep(0.01)
-                continue
-            fails = 0
-            if self.mirror:
-                frame = cv2.flip(frame, 1)
-            with self._cond:
-                self._latest = frame                  # never modified after this point
-                self._seq += 1
-                self._cond.notify_all()
- 
-    def latest(self):
-        """(sequence number, newest frame) - returns at once; frame is None before the first one."""
-        with self._cond:
-            return self._seq, self._latest
- 
-    def wait_frame(self, last_seq, timeout=0.5):
-        """Block until a frame newer than last_seq exists. Returns (seq, frame) or (last_seq, None)."""
-        with self._cond:
-            if self._seq == last_seq:
-                self._cond.wait(timeout)
-            if self._seq == last_seq:
-                return last_seq, None
-            return self._seq, self._latest
- 
-    def read(self):
-        """(ok, BGR frame) like cv2.VideoCapture.read()."""
-        if self._thread is not None:
-            seq, frame = self.latest()
-            return frame is not None, frame
+
+    def _grab_rgb(self):
+        if self._picam is not None:
+            req = self._picam.capture_request()
+            try:
+                frame = req.make_array("main")
+            finally:
+                req.release()
+            if frame is None or frame.size == 0:
+                return None
+            if frame.shape[2] == 4:
+                frame = frame[:, :, :3]
+            if self.swap_rb:
+                frame = frame[:, :, ::-1]
+            return np.ascontiguousarray(frame)
+
         if self._cv is not None:
             ok, frame = self._cv.read()
-            return ok, (self._fix(frame) if ok else frame)
-        return False, None
- 
+            if not ok or frame is None or frame.size == 0:
+                return None
+            # Single NumPy slice handles horizontal mirror + BGR->RGB without extra cv2 calls
+            if self.mirror:
+                frame = frame[:, ::-1, ::-1] if not self.swap_rb else frame[:, ::-1, :]
+            elif not self.swap_rb:
+                frame = frame[:, :, ::-1]
+            return np.ascontiguousarray(frame)
+
+        return None
+
+    def _reader(self):
+        fails = 0
+        min_dt = 1.0 / self.fps
+        while not self._stop:
+            t0 = time.perf_counter()
+            try:
+                frame = self._grab_rgb()
+            except Exception as exc:
+                if not self._stop:
+                    print("[Camera] capture error:", exc, file=sys.stderr)
+                frame = None
+
+            if frame is None:
+                fails += 1
+                if fails > 150:
+                    break
+                time.sleep(0.02)
+                continue
+
+            fails = 0
+            with self._cond:
+                self._latest = frame
+                self._seq += 1
+                self._cond.notify_all()
+
+            # Pace software fallback; Picamera2 is already paced by FrameDurationLimits
+            if self._picam is None:
+                rest = min_dt - (time.perf_counter() - t0)
+                if rest > 0.002:
+                    time.sleep(rest)
+
+    def latest(self):
+        with self._cond:
+            return self._seq, self._latest
+
+    def wait_frame(self, last_seq, timeout=0.5):
+        with self._cond:
+            if not self._stop and self._seq == last_seq:
+                self._cond.wait(timeout)
+            if self._stop or self._seq == last_seq:
+                return last_seq, None
+            return self._seq, self._latest
+
+    def read(self):
+        if self._thread is not None:
+            _, frame = self.latest()
+            return frame is not None, frame
+        frame = self._grab_rgb()
+        return frame is not None, frame
+
     def isOpened(self):
-        return self._cv is not None and self._cv.isOpened()
- 
+        return self._picam is not None or (self._cv is not None and self._cv.isOpened())
+
     def release(self):
         self._stop = True
+        with self._cond:
+            self._cond.notify_all()
         if self._thread is not None:
-            self._thread.join(timeout=1.0)
+            self._thread.join(timeout=1.5)
             self._thread = None
+        if self._picam is not None:
+            try:
+                self._picam.stop()
+            except Exception:
+                pass
+            try:
+                self._picam.close()
+            except Exception:
+                pass
+            self._picam = None
         if self._cv is not None:
-            self._cv.release()
+            try:
+                self._cv.release()
+            except Exception:
+                pass
             self._cv = None
- 
+
     def help_text(self):
         tried = "\n".join("  - " + line for line in self.log) or "  - nothing was tried"
-        tips = ("\nOn a Raspberry Pi 4:\n"
-                "  * Pi Camera:  sudo apt install -y libcamera-tools v4l2-compat   (package names vary:\n"
-                "                the command you need is `libcamerify`; try `sudo apt install libcamera-v4l2`)\n"
-                "  * Test the camera:  rpicam-hello   (or libcamera-hello)\n"
-                "  * Run the app:      libcamerify python main.py\n"
-                "  * Check the ribbon c         able, then reboot.\n"
-                "  * USB webcam: ls /dev/video*   and   sudo usermod -aG video $USER (log out/in)\n"
-                "  * Make sure no other program is using the camera.")
+        tips = (
+            "\nOn Raspberry Pi 4 (Ubuntu 26.10):\n"
+            "  * Install Picamera2: sudo apt update && sudo apt install -y python3-picamera2\n"
+            "  * If using a virtualenv, create it with: python3 -m venv --system-site-packages .venv\n"
+            "  * Test the CSI camera: cam -l   or   rpicam-hello\n"
+            "  * Ensure your user is in the video group: sudo usermod -aG video $USER (re-login)\n"
+            "  * Make sure no other program is using the camera."
+        )
         return "Could not open a camera.\n" + tried + tips
- 
- 
-if __name__ == "__main__":                # libcamerify python camera.py  -> quick diagnostic
+
+
+if __name__ == "__main__":
     cam = Camera()
     try:
         cam.open().start()
         seq, t0 = 0, time.time()
-        while time.time() - t0 < 3:
-            seq, frame = cam.wait_frame(seq)
-        print("OK:", cam.name, "- frame:", None if frame is None else frame.shape,
-              f"- {seq / 3:.1f} fps measured")
+        frame = None
+        while time.time() - t0 < 3.0:
+            seq, f = cam.wait_frame(seq, timeout=0.5)
+            if f is not None:
+                frame = f
+        print(
+            "OK:", cam.name,
+            "- frame:", None if frame is None else frame.shape,
+            f"- {seq / 3.0:.1f} fps measured",
+        )
     except CameraError as exc:
         print(exc)
     finally:
         cam.release()
- 
