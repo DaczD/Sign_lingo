@@ -22,9 +22,9 @@ def is_raspberry_pi():
 # infer_fps   : upper limit for hand tracking (it runs in its own thread, separate from the picture)
 # loop_ms     : minimum pause between screen refreshes;  display : max size of the video on screen
 FULL = {"model_complexity": 1, "infer_width": 320, "infer_fps": 30, "loop_ms": 10, "avatar_ms": 110,
-        "display": (460, 340), "draw_landmarks": True}
-LITE = {"model_complexity": 0, "infer_width": 256, "infer_fps": 15, "loop_ms": 20, "avatar_ms": 220,
-        "display": (360, 270), "draw_landmarks": True}
+        "display": (460, 340), "camera_fps": 30, "display_fps": 30, "idle_fps": 10, "limit_display": False, "draw_landmarks": True}
+LITE = {"model_complexity": 0, "infer_width": 256, "infer_fps": 10, "loop_ms": 20, "avatar_ms": 220,
+        "display": (360, 270), "camera_fps": 15, "display_fps": 15, "idle_fps": 4, "limit_display": True, "draw_landmarks": True}
  
  
 def use_lite():

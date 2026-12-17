@@ -54,6 +54,8 @@ class SignTeacherApp:
         self.photo_size = 130 if self.compact else SIGN_PHOTO_SIZE
  
         self.profile = get_profile()          # lite settings on a Raspberry Pi
+        self._frame_time = time.time()
+        self._ref_cache = {}
         self._shown_seq = 0            # newest camera frame already drawn
         self._last_rseq = 0            # newest hand-tracking result already used
         self._detection_key = None     # cached result for (tracking result, selected sign)
@@ -90,7 +92,7 @@ class SignTeacherApp:
         self.tip_history = deque(maxlen=60)  # recent index/pinky fingertip positions
         self.progress = {s: 0 for s in ALPHABET}
  
-        self.cap = Camera()
+        self.cap = Camera(fps=self.profile["camera_fps"])
         try:
             self.cap.open()
         except CameraError as exc:
@@ -100,7 +102,7 @@ class SignTeacherApp:
         print("Camera:", self.cap.name)
         self.cap.start()                                      # capture thread
         self.tracker = HandTracker(self.hands, self.cap, self.profile["infer_width"],
-                                   self.profile["infer_fps"]).start()   # hand-tracking thread
+                                   self.profile["infer_fps"], self.profile["idle_fps"]).start()   # hand-tracking thread
  
         # Miku-sensei (teacher + voice)
         self.voice = MikuVoice()
@@ -235,7 +237,9 @@ class SignTeacherApp:
  
     def _show_reference(self, sign):
         """Show the picture of `sign` (photo for letters, drawing for the other signs)."""
-        img = load_sign_image(sign, self.photo_size)
+        if sign not in self._ref_cache:
+            self._ref_cache[sign] = load_sign_image(sign, self.photo_size)
+        img = self._ref_cache[sign]
         if img is None:
             self.ref_label.imgtk = None
             self.ref_label.configure(image="", text=f"No picture for\n{sign} yet.\n\nSee 'How to form it'.")
@@ -375,8 +379,9 @@ class SignTeacherApp:
         if time.time() - self._last_save > 20:       # keep her memory of your progress up to date
             self._last_save = time.time()
             self.brain.save()
-        self.lbl_voice_status.config(text=self.voice.status)
-        self.lbl_chat_mode.config(text=self.brain.mode_text)
+        for label, text in ((self.lbl_voice_status, self.voice.status), (self.lbl_chat_mode, self.brain.mode_text)):
+            if label.cget("text") != text:
+                label.config(text=text)
         self.window.after(150, self._poll_ui)
  
     # ====================== HELP GUIDE (from mikudayo) ======================
@@ -618,9 +623,13 @@ class SignTeacherApp:
         t_start = time.perf_counter()
         seq, frame = self.cap.latest()                  # instant: the capture thread does the waiting
         if frame is None or seq == self._shown_seq:
-            self.window.after(5, self.update)           # nothing new yet
+            if time.time() - self._frame_time > 3:
+                self.feedback, self.feedback_color = "Camera stalled - if it stays, restart the app", "#ff8a80"
+                self._set_feedback()
+            self.window.after(10, self.update)          # nothing new yet
             return
         self._shown_seq = seq
+        self._frame_time = time.time()
  
         rseq, hand_landmarks = self.tracker.latest()    # newest result from the tracking thread
         if rseq != self._last_rseq:
@@ -693,6 +702,8 @@ class SignTeacherApp:
         if self.compact:                    # fill the space that is left, never stretch beyond 1:1
             max_w = w if avail < 100 else avail - 12
             max_h = h if avail_h < 100 else avail_h - 12
+            if self.profile["limit_display"]:
+                max_w, max_h = min(max_w, dw), min(max_h, dh)
             scale = min(max_w / w, max_h / h, 1.0)
         else:
             max_w = dw if avail < 100 else min(dw, avail - 12)
@@ -714,7 +725,7 @@ class SignTeacherApp:
             self._photo.paste(img)                      # update the existing Tk image in place
  
         spent = int((time.perf_counter() - t_start) * 1000)
-        self.window.after(max(1, self.profile["loop_ms"] - spent), self.update)
+        self.window.after(max(5, 1000 // self.profile["display_fps"] - spent), self.update)
  
     def on_close(self):
         self.brain.save()

@@ -146,24 +146,44 @@ class Camera:
         return self
  
     def _reader(self):
-        cap, fails = self._cv, 0
-        while not self._stop and cap is not None:
-            ok, frame = cap.read()
-            frame = self._fix(frame) if ok else None
+        fails, due = 0, 0.0
+        while not self._stop:
+            ok, frame = False, None
+            try:
+                if self._cv is not None:
+                    ok, frame = self._cv.read()          # read every frame so none queue up
+                    now = time.monotonic()
+                    if ok and now < due:
+                        continue                         # above the target fps: discard
+                    frame = self._fix(frame) if ok else None
+            except Exception as exc:
+                print("camera read error:", exc)
+                ok = False
             if not ok or frame is None or frame.size == 0:
                 fails += 1
-                if fails > 200:                       # camera unplugged / stuck
-                    break
-                time.sleep(0.01)
+                if fails > 50:                           # camera stopped: reopen it
+                    print("camera stopped - reopening")
+                    try:
+                        if self._cv is not None:
+                            self._cv.release()
+                            self._cv = None
+                        time.sleep(1.0)
+                        if not self._stop:
+                            self._open_opencv()
+                    except Exception as exc:
+                        print("camera reopen failed:", exc)
+                    fails = 0 if self._cv is not None else 50
+                time.sleep(0.02)
                 continue
             fails = 0
+            due = max(due + 1.0 / self.fps, now)
             if self.mirror:
                 frame = cv2.flip(frame, 1)
             with self._cond:
-                self._latest = frame                  # never modified after this point
+                self._latest = frame                     # never modified after this point
                 self._seq += 1
                 self._cond.notify_all()
- 
+
     def latest(self):
         """(sequence number, newest frame) - returns at once; frame is None before the first one."""
         with self._cond:
@@ -194,12 +214,14 @@ class Camera:
     def release(self):
         self._stop = True
         if self._thread is not None:
-            self._thread.join(timeout=1.0)
+            self._thread.join(timeout=2.0)
+            if self._thread.is_alive():                  # stuck in the driver: leave it to process exit
+                return
             self._thread = None
         if self._cv is not None:
             self._cv.release()
             self._cv = None
- 
+
     def help_text(self):
         tried = "\n".join("  - " + line for line in self.log) or "  - nothing was tried"
         tips = ("\nOn a Raspberry Pi 4:\n"

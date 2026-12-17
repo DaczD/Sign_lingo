@@ -16,11 +16,12 @@ import cv2  # type: ignore[reportMissingImports]
  
  
 class HandTracker:
-    def __init__(self, hands, camera, width=320, max_fps=30):
+    def __init__(self, hands, camera, width=320, max_fps=30, idle_fps=5):
         self.hands = hands
         self.cam = camera
         self.width = width
         self.min_dt = 1.0 / max(1, max_fps)
+        self.idle_dt = 1.0 / max(1, idle_fps)
         self._lock = threading.Lock()
         self._seq = 0
         self._landmarks = None
@@ -46,6 +47,7 @@ class HandTracker:
  
     def _loop(self):
         cam_seq = 0
+        last_hand = time.perf_counter()
         while self._run:
             t0 = time.perf_counter()
             cam_seq, frame = self.cam.wait_frame(cam_seq, timeout=0.3)
@@ -67,7 +69,10 @@ class HandTracker:
             with self._lock:
                 self._seq += 1
                 self._landmarks = lm
-            rest = self.min_dt - (time.perf_counter() - t0)
+            if lm is not None:
+                last_hand = t0
+            target = self.idle_dt if t0 - last_hand > 2.0 else self.min_dt    # slow down with no hand
+            rest = max(0.02, target - (time.perf_counter() - t0))             # always leave a gap
             if rest > 0:                                # saves CPU (important on a Pi)
                 time.sleep(rest)
  
