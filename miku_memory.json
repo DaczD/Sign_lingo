@@ -1,9 +1,15 @@
 {
  "stats": {
   "A": {
+<<<<<<< HEAD
    "ok": 17,
    "struggle": 124.95165848731995,
    "hints": 5
+=======
+   "ok": 19,
+   "struggle": 114.3034131526947,
+   "hints": 4
+>>>>>>> picam-2-version
   },
   "I LOVE YOU": {
    "ok": 14,
@@ -46,8 +52,13 @@
    "hints": 0
   },
   "B": {
+<<<<<<< HEAD
    "ok": 5,
    "struggle": 27.723289966583252,
+=======
+   "ok": 6,
+   "struggle": 29.751842975616455,
+>>>>>>> picam-2-version
    "hints": 0
   },
   "D": {
