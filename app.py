@@ -94,11 +94,15 @@ class SignTeacherApp:
                 max_fps=self.profile["infer_fps"],
                 model_complexity=self.profile["model_complexity"],
             ).start()
+        
         except Exception as exc:
             self.cap.release()
             messagebox.showerror("Hand Tracking Error", str(exc))
             self.window.destroy()
             return
+
+ 
+
 
         self.voice = MikuVoice()
         self.brain = MikuBrain()

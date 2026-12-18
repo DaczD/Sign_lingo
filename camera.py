@@ -10,16 +10,19 @@ On Raspberry Pi 4 (Ubuntu 26.10):
   Note: On Pi 4, the ISP lores stream only supports YUV420, so we configure `main`
   directly at the compact display size (e.g. 480x360) and stride-slice for inference.
 
-USB webcams / non-Pi systems fall back to optional OpenCV only if needed.
+USB webcams / non-Pi systems skip Picamera2 automatically and fall back to OpenCV (V4L2/DSHOW).
 Test standalone:  python3 camera.py
 """
+import atexit
 import sys
 import threading
 import time
 
 import numpy as np
 
-from config import CAMERA_BACKEND, CAMERA_FPS, CAMERA_INDEX, CAMERA_SIZE, CAMERA_SWAP_RB
+from config import (
+    CAMERA_BACKEND, CAMERA_FPS, CAMERA_INDEX, CAMERA_SIZE, CAMERA_SWAP_RB, is_raspberry_pi,
+)
 
 
 class CameraError(Exception):
@@ -49,7 +52,11 @@ class Camera:
 
     # ---------------- opening ----------------
     def open(self):
-        if self.backend in ("auto", "picamera2"):
+        use_picam = (
+            self.backend == "picamera2"
+            or (self.backend == "auto" and is_raspberry_pi())
+        )
+        if use_picam:
             try:
                 if self._open_picamera2():
                     return self
@@ -78,7 +85,8 @@ class Camera:
             self.log.append("picamera2: no CSI camera detected")
             return False
 
-        picam = Picamera2(camera_num=min(self.index, len(cameras) - 1))
+        cam_idx = min(self.index, len(cameras) - 1)
+        picam = Picamera2(camera_num=cam_idx)
         try:
             frame_us = int(1_000_000 / self.fps)
             transform = Transform(hflip=1) if self.mirror else Transform()
@@ -103,10 +111,11 @@ class Camera:
                 req.release()
 
             self._picam = picam
-            model = cameras[min(self.index, len(cameras) - 1)].get("Model", "Pi Camera")
+            model = cameras[cam_idx].get("Model", "Pi Camera")
             self.name = f"Picamera2 ({model} {self.size[0]}x{self.size[1]}@{self.fps}fps)"
             return True
         except Exception:
+            atexit.unregister(picam.close)
             try:
                 picam.stop()
             except Exception:
@@ -262,6 +271,7 @@ class Camera:
             self._thread.join(timeout=1.5)
             self._thread = None
         if self._picam is not None:
+            atexit.unregister(self._picam.close)
             try:
                 self._picam.stop()
             except Exception:

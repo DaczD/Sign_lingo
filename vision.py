@@ -11,6 +11,8 @@ import sys
 import threading
 import time
 import urllib.request
+import platform
+
 
 import numpy as np
 from PIL import ImageDraw
@@ -57,6 +59,22 @@ def draw_hand_landmarks(pil_img, landmarks):
     for x, y in coords:
         draw.ellipse((x - r, y - r, x + r, y + r), fill=(120, 255, 0))
 
+def _cpu_lacks_aes_on_arm64():
+    """Return True on Linux aarch64 CPUs (e.g. Raspberry Pi 4 / Cortex-A72) without hw AES."""
+    machine = platform.machine().lower()
+    if machine not in ("aarch64", "arm64") or not sys.platform.startswith("linux"):
+        return False
+    if os.environ.get("MEDIAPIPE_SKIP_AES_CHECK") == "1":
+        return False
+    try:
+        with open("/proc/cpuinfo", "r", encoding="utf-8", errors="ignore") as f:
+            for line in f:
+                if line.lower().startswith("features"):
+                    flags = line.split(":", 1)[1].split()
+                    return "aes" not in flags
+    except OSError:
+        pass
+    return False
 
 class HandTracker:
     """Runs MediaPipe HandLandmarker in a dedicated daemon thread at a capped FPS.
@@ -89,6 +107,17 @@ class HandTracker:
         self._init_mediapipe()
 
     def _init_mediapipe(self):
+        if _cpu_lacks_aes_on_arm64():
+            raise RuntimeError(
+                "This CPU (aarch64 without hardware AES, e.g. Raspberry Pi 4) cannot run "
+                "Google's prebuilt MediaPipe 1.x wheel (it aborts with SIGILL: aes required).\n\n"
+                "Fix options:\n"
+                "  1. Uninstall the AES wheel and install a baseline ARMv8.0 / non-AES build "
+                "of MediaPipe (set MEDIAPIPE_SKIP_AES_CHECK=1 if using a custom build).\n"
+                "  2. Use a Python 3.12 env with an older mediapipe (0.10.x) wheel.\n"
+                "  3. Run on Raspberry Pi 5 (Cortex-A76 supports hardware AES)."
+            )
+
         try:
             import mediapipe as mp
         except ImportError as exc:
@@ -98,7 +127,7 @@ class HandTracker:
 
         self._mp = mp
 
-        # Preferred path: MediaPipe Tasks API (Python 3.14 / Ubuntu 26.10 compatible)
+        # Preferred path: MediaPipe Tasks API (Python 3.9-3.14)
         if hasattr(mp, "tasks"):
             from mediapipe.tasks import python as mp_python
             from mediapipe.tasks.python import vision as mp_vision
@@ -116,7 +145,7 @@ class HandTracker:
             self._mode = "tasks"
             return
 
-        # Graceful fallback for older mediapipe (<0.10.30) environments
+        # Fallback for older mediapipe (<0.10.30) environments
         if hasattr(mp, "solutions") and hasattr(mp.solutions, "hands"):
             self._detector = mp.solutions.hands.Hands(
                 static_image_mode=False,
